@@ -11,6 +11,8 @@ import copy
 import itertools
 import numbers
 
+import numpy as np
+
 from Bio.Align import Alignment
 from Bio.Align import MultipleSeqAlignment
 from Bio.Align import substitution_matrices
@@ -721,22 +723,24 @@ class DistanceTreeConstructor(TreeConstructor):
             raise TypeError("Must provide a DistanceMatrix object.")
 
         # make a copy of the distance matrix to be used
-        dm = copy.deepcopy(distance_matrix)
+        dm = self._to_symmetric_array(distance_matrix)
         # init terminal clades
-        clades = [BaseTree.Clade(None, name) for name in dm.names]
-        # init minimum index
-        min_i = 0
-        min_j = 0
+        clades = [BaseTree.Clade(None, name) for name in distance_matrix.names]
+        # distance from each clade to its terminals
+        heights = [0] * len(clades)
+        # row and column of each pair of clades, in row-major order; the pairs
+        # among the first n clades are the first n * (n - 1) / 2 entries
+        rows, cols = np.tril_indices(len(clades), -1)
         inner_count = 0
-        while len(dm) > 1:
-            min_dist = dm[1, 0]
-            # find minimum index
-            for i in range(1, len(dm)):
-                for j in range(0, i):
-                    if min_dist >= dm[i, j]:
-                        min_dist = dm[i, j]
-                        min_i = i
-                        min_j = j
+        while len(clades) > 1:
+            n = len(clades)
+            # find minimum index, using the last one if there are ties
+            n_pairs = n * (n - 1) // 2
+            distances = dm[rows[:n_pairs], cols[:n_pairs]]
+            closest = np.flatnonzero(distances == np.nanmin(distances))[-1]
+            min_i = int(rows[closest])
+            min_j = int(cols[closest])
+            min_dist = float(distances[closest])
 
             # create clade
             clade1 = clades[min_i]
@@ -746,22 +750,21 @@ class DistanceTreeConstructor(TreeConstructor):
             inner_clade.clades.append(clade1)
             inner_clade.clades.append(clade2)
             # assign branch length
-            clade1.branch_length = min_dist * 1.0 / 2 - self._height_of(clade1)
-            clade2.branch_length = min_dist * 1.0 / 2 - self._height_of(clade2)
+            clade1.branch_length = min_dist / 2 - heights[min_i]
+            clade2.branch_length = min_dist / 2 - heights[min_j]
 
             # update node list
             clades[min_j] = inner_clade
             del clades[min_i]
+            heights[min_j] = max(
+                heights[min_i] + clade1.branch_length,
+                heights[min_j] + clade2.branch_length,
+            )
+            del heights[min_i]
 
             # rebuild distance matrix,
             # set the distances of new node at the index of min_j
-            for k in range(0, len(dm)):
-                if k != min_i and k != min_j:
-                    dm[min_j, k] = (dm[min_i, k] + dm[min_j, k]) / 2
-
-            dm.names[min_j] = "Inner" + str(inner_count)
-
-            del dm[min_i]
+            dm = self._merge(dm, min_i, min_j, (dm[min_i] + dm[min_j]) / 2)
         inner_clade.branch_length = 0
         return BaseTree.Tree(inner_clade)
 
@@ -776,29 +779,20 @@ class DistanceTreeConstructor(TreeConstructor):
         if not isinstance(distance_matrix, DistanceMatrix):
             raise TypeError("Must provide a DistanceMatrix object.")
 
-        # make a copy of the distance matrix to be used
-        dm = copy.deepcopy(distance_matrix)
         # init terminal clades
-        clades = [BaseTree.Clade(None, name) for name in dm.names]
-        # init node distance
-        node_dist = [0] * len(dm)
-        # init minimum index
-        min_i = 0
-        min_j = 0
+        clades = [BaseTree.Clade(None, name) for name in distance_matrix.names]
         inner_count = 0
         # special cases for Minimum Alignment Matrices
-        if len(dm) == 1:
+        if len(clades) == 1:
             root = clades[0]
 
             return BaseTree.Tree(root, rooted=False)
-        elif len(dm) == 2:
+        elif len(clades) == 2:
             # minimum distance will always be [1,0]
-            min_i = 1
-            min_j = 0
-            clade1 = clades[min_i]
-            clade2 = clades[min_j]
-            clade1.branch_length = dm[min_i, min_j] / 2.0
-            clade2.branch_length = dm[min_i, min_j] - clade1.branch_length
+            clade1 = clades[1]
+            clade2 = clades[0]
+            clade1.branch_length = distance_matrix[1, 0] / 2.0
+            clade2.branch_length = distance_matrix[1, 0] - clade1.branch_length
             inner_clade = BaseTree.Clade(None, "Inner")
             inner_clade.clades.append(clade1)
             inner_clade.clades.append(clade2)
@@ -806,25 +800,25 @@ class DistanceTreeConstructor(TreeConstructor):
             root = clades[0]
 
             return BaseTree.Tree(root, rooted=False)
-        while len(dm) > 2:
-            # calculate nodeDist
-            for i in range(0, len(dm)):
-                node_dist[i] = 0
-                for j in range(0, len(dm)):
-                    node_dist[i] += dm[i, j]
-                node_dist[i] = node_dist[i] / (len(dm) - 2)
 
-            # find minimum distance pair
-            min_dist = dm[1, 0] - node_dist[1] - node_dist[0]
-            min_i = 0
-            min_j = 1
-            for i in range(1, len(dm)):
-                for j in range(0, i):
-                    temp = dm[i, j] - node_dist[i] - node_dist[j]
-                    if min_dist > temp:
-                        min_dist = temp
-                        min_i = i
-                        min_j = j
+        # make a copy of the distance matrix to be used
+        dm = self._to_symmetric_array(distance_matrix)
+        # used to ignore the diagonal and the redundant upper triangle
+        not_lower = np.triu(np.ones(dm.shape, dtype=bool))
+        while len(clades) > 2:
+            n = len(clades)
+            # calculate nodeDist; summing over the first axis adds the rows one by
+            # one, as rounding differences can change which pair is the closest
+            node_dist = dm.sum(axis=0) / (n - 2)
+
+            # find minimum distance pair, using the first one if there are ties
+            temp = dm - node_dist[:, np.newaxis] - node_dist
+            temp[not_lower[:n, :n]] = np.inf
+            min_i, min_j = divmod(int(temp.argmin()), n)
+            if min_i == 1:
+                # keep the first two clades in their original order
+                min_i, min_j = 0, 1
+            min_dist = float(dm[min_i, min_j])
             # create clade
             clade1 = clades[min_i]
             clade2 = clades[min_j]
@@ -834,9 +828,9 @@ class DistanceTreeConstructor(TreeConstructor):
             inner_clade.clades.append(clade2)
             # assign branch length
             clade1.branch_length = (
-                dm[min_i, min_j] + node_dist[min_i] - node_dist[min_j]
+                min_dist + float(node_dist[min_i]) - float(node_dist[min_j])
             ) / 2.0
-            clade2.branch_length = dm[min_i, min_j] - clade1.branch_length
+            clade2.branch_length = min_dist - clade1.branch_length
 
             # update node list
             clades[min_j] = inner_clade
@@ -844,38 +838,44 @@ class DistanceTreeConstructor(TreeConstructor):
 
             # rebuild distance matrix,
             # set the distances of new node at the index of min_j
-            for k in range(0, len(dm)):
-                if k != min_i and k != min_j:
-                    dm[min_j, k] = (
-                        dm[min_i, k] + dm[min_j, k] - dm[min_i, min_j]
-                    ) / 2.0
-
-            dm.names[min_j] = "Inner" + str(inner_count)
-            del dm[min_i]
+            dm = self._merge(dm, min_i, min_j, (dm[min_i] + dm[min_j] - min_dist) / 2.0)
 
         # set the last clade as one of the child of the inner_clade
         root = None
         if clades[0] == inner_clade:
             clades[0].branch_length = 0
-            clades[1].branch_length = dm[1, 0]
+            clades[1].branch_length = float(dm[1, 0])
             clades[0].clades.append(clades[1])
             root = clades[0]
         else:
-            clades[0].branch_length = dm[1, 0]
+            clades[0].branch_length = float(dm[1, 0])
             clades[1].branch_length = 0
             clades[1].clades.append(clades[0])
             root = clades[1]
 
         return BaseTree.Tree(root, rooted=False)
 
-    def _height_of(self, clade):
-        """Calculate clade height -- the longest path to any terminal (PRIVATE)."""
-        if clade.is_terminal():
-            height = 0
-        else:
-            height = max(self._height_of(c) + c.branch_length for c in clade.clades)
+    @staticmethod
+    def _to_symmetric_array(distance_matrix):
+        """Return a DistanceMatrix as a new symmetric 2D NumPy array (PRIVATE)."""
+        n = len(distance_matrix)
+        array = np.zeros((n, n))
+        for i, row in enumerate(distance_matrix.matrix):
+            array[i, :i] = array[:i, i] = row[:i]
+        return array
 
-        return height
+    @staticmethod
+    def _merge(dm, i, j, distances):
+        """Replace clade j by the merger of clades i and j, drop i (PRIVATE).
+
+        Argument distances has the distance from the merged clade to each clade.
+        """
+        dm[j] = dm[:, j] = distances
+        dm[j, j] = 0
+        # move up the rows and columns after i
+        dm[i:-1] = dm[i + 1 :]
+        dm[:, i:-1] = dm[:, i + 1 :]
+        return dm[:-1, :-1]
 
 
 # #################### Tree Scoring and Searching Classes #####################

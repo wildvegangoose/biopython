@@ -301,6 +301,65 @@ class DistanceTreeConstructorTest(unittest.TestCase):
         self.assertTrue(Consensus._equal_topology(tree, ref_tree))
         # ref_tree.close()
 
+    def test_ties(self):
+        """Check which pair is joined first if distances are equal."""
+        names = ["A", "B", "C", "D", "E", "F"]
+        matrix = [
+            [0],
+            [4, 0],
+            [4, 4, 0],
+            [2, 4, 4, 0],
+            [4, 2, 4, 4, 0],
+            [4, 4, 2, 4, 4, 0],
+        ]
+        dm = DistanceMatrix(names, matrix)
+        tree = self.constructor.nj(dm)
+        self.assertEqual(
+            tree.format("newick").strip(),
+            "(((D:1,A:1)Inner1:1,(E:1,B:1)Inner2:1)Inner3:1,C:1,F:1)Inner4:0;",
+        )
+        tree = self.constructor.upgma(dm)
+        self.assertEqual(
+            tree.format("newick").strip(),
+            "(((F:1,C:1)Inner1:1,(E:1,B:1)Inner2:1)Inner4:0,(D:1,A:1)Inner3:1)Inner5:0;",
+        )
+        # the input should not be modified
+        self.assertEqual(dm.names, ["A", "B", "C", "D", "E", "F"])
+        self.assertEqual(dm.matrix[3], [2, 4, 4, 0])
+        self.assertEqual(dm.matrix[5], [4, 4, 2, 4, 4, 0])
+
+    def test_nj_one_or_two_taxa(self):
+        tree = self.constructor.nj(DistanceMatrix(["A"]))
+        self.assertEqual(tree.format("newick").strip(), "A:0;")
+        tree = self.constructor.nj(DistanceMatrix(["A", "B"], [[0], [3, 0]]))
+        self.assertEqual(tree.format("newick").strip(), "(B:1.5,A:1.5)Inner:0;")
+
+    def test_nj_additive_distances(self):
+        """Check that neighbor joining recovers the distances in a known tree."""
+        # caterpillar tree, with taxon i attached to the backbone at position i
+        stems = [3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 8]
+        names = [f"T{i}" for i in range(len(stems))]
+        matrix = [
+            [stems[i] + stems[j] + (i - j) for j in range(i)] + [0]
+            for i in range(len(stems))
+        ]
+        tree = self.constructor.nj(DistanceMatrix(names, matrix))
+        self.assertEqual({clade.name for clade in tree.get_terminals()}, set(names))
+        for i, j in combinations(range(len(stems)), 2):
+            self.assertAlmostEqual(tree.distance(names[i], names[j]), matrix[j][i])
+
+    def test_upgma_ultrametric(self):
+        """Check that all taxa are at the same distance from the UPGMA root."""
+        names = [f"T{i}" for i in range(12)]
+        matrix = [[1 + (i * j) % 7 for j in range(i)] + [0] for i in range(12)]
+        tree = self.constructor.upgma(DistanceMatrix(names, matrix))
+        self.assertEqual({clade.name for clade in tree.get_terminals()}, set(names))
+        depths = tree.depths()
+        expected = depths[tree.find_any("T0")]
+        self.assertGreater(expected, 0)
+        for clade in tree.get_terminals():
+            self.assertAlmostEqual(depths[clade], expected)
+
 
 class ParsimonyScorerTest(unittest.TestCase):
     """Test ParsimonyScorer."""
